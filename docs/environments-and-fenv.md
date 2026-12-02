@@ -104,6 +104,26 @@ This makes `haven2025+calming.fenv`.
 | `--fast` | Pack in parallel: several times quicker, about 3% bigger |
 | `--no-optimize` | Keep geometry that can't be seen from anywhere you can be (also works with `convert` and `upgrade`) |
 
+### Import a model with a baked lightmap
+
+When importing `.gltf` or `.glb`, a mesh primitive can bind a baked diffuse lightmap
+through its `extras` object.
+
+```json
+"extras": {
+  "frameStudioLightmap": {
+    "uri": "lighting/room.hdr",
+    "texCoord": 1
+  }
+}
+```
+
+`uri` is a relative file path inside the model directory. Use a linear Radiance `.hdr`
+or an sRGB image such as a PNG. `texCoord` selects that primitive's `TEXCOORD_n` attribute
+and uses the glTF UV origin at the top left. The lightmap RGB multiplies the existing
+base color, and the original material supplies opacity. Several primitives can reference
+the same file. The packed `.fenv` embeds the atlas.
+
 ### upgrade: re-bake with the current version
 
 ```sh

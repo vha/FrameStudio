@@ -1,4 +1,6 @@
 #include "model_import.h"
+#include "core/tinyjson.h"
+#include "half_float.h"
 #include "video_clip.h"
 
 #define CGLTF_IMPLEMENTATION
@@ -14,12 +16,14 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <sstream>
 
 extern "C" unsigned char* stbi_load_from_memory(const unsigned char* buffer, int len, int* x, int* y, int* comp, int req_comp);
 extern "C" float* stbi_loadf_from_memory(const unsigned char* buffer, int len, int* x, int* y, int* comp, int req_comp);
 extern "C" void stbi_image_free(void* retval_from_stbi_load);
 extern "C" int stbi_info_from_memory(const unsigned char* buffer, int len, int* x, int* y, int* comp);
+extern "C" int stbi_is_hdr_from_memory(const unsigned char* buffer, int len);
 
 // At most this many pixels decoded (16384 x 8192, a 16K panorama): a small damaged file can claim a picture of
 // gigabytes. (stb itself also refuses a side over 16384: stb_image_impl.c.)
@@ -89,6 +93,101 @@ bool decode(const u8* data, size_t n, Image& img) {
     return true;
 }
 
+struct ImportedLightmap {
+    std::shared_ptr<const std::vector<u16>> pixels;
+    u32 width = 0, height = 0;
+};
+
+ImportedLightmap readLightmap(const fs::path& path) {
+    const auto bytes = readFile(path.u8string());
+    if (!sizeOk(bytes.data(), bytes.size())) return {};
+    const int size = static_cast<int>(bytes.size());
+    int w = 0, h = 0, components = 0;
+    std::unique_ptr<float, decltype(&stbi_image_free)> hdr(nullptr, stbi_image_free);
+    std::unique_ptr<u8, decltype(&stbi_image_free)> ldr(nullptr, stbi_image_free);
+    if (stbi_is_hdr_from_memory(bytes.data(), size))
+        hdr.reset(stbi_loadf_from_memory(bytes.data(), size, &w, &h, &components, 4));
+    else
+        ldr.reset(stbi_load_from_memory(bytes.data(), size, &w, &h, &components, 4));
+    if (!hdr && !ldr) return {};
+    float linear[256];
+    if (ldr) {
+        for (int i = 0; i < 256; ++i) {
+            const float s = i / 255.0f;
+            linear[i] = s <= 0.04045f ? s / 12.92f : std::pow((s + 0.055f) / 1.055f, 2.4f);
+        }
+    }
+    auto half = std::make_shared<std::vector<u16>>(static_cast<size_t>(w) * h * 4);
+    for (size_t i = 0; i < half->size(); i += 4) {
+        for (size_t c = 0; c < 3; ++c) {
+            const float value = hdr ? hdr.get()[i + c] : linear[ldr.get()[i + c]];
+            (*half)[i + c] = toHalf(std::max(0.0f, std::min(value, 65504.0f)));
+        }
+        (*half)[i + 3] = toHalf(1.0f);
+    }
+    return {std::move(half), static_cast<u32>(w), static_cast<u32>(h)};
+}
+
+bool bindLightmap(const cgltf_primitive& prim, size_t vertices, const fs::path& dir, MeshData& md,
+                  std::map<fs::path, ImportedLightmap>& lightmaps, std::vector<std::string>& files, std::string& error) {
+    if (!prim.extras.data) return true;
+    tinyjson::Value extras;
+    try { extras = tinyjson::parse(prim.extras.data); }
+    catch (...) {
+        if (!std::strstr(prim.extras.data, "\"frameStudioLightmap\"")) return true;
+        error = "invalid lightmap metadata on " + md.name;
+        return false;
+    }
+    if (!extras.has("frameStudioLightmap")) return true;
+    const auto& binding = static_cast<const tinyjson::Value&>(extras)["frameStudioLightmap"];
+    const auto& uri = binding["uri"];
+    const auto& set = binding["texCoord"];
+    if (!binding.isObject() || !uri.isString() || uri.strVal.empty() || uri.strVal.find('\0') != std::string::npos ||
+        !set.isInt() || set.intVal < 0 || set.intVal > INT32_MAX) {
+        error = "lightmap on " + md.name + " requires a relative uri and an integer texCoord";
+        return false;
+    }
+    const cgltf_accessor* uv = nullptr;
+    for (size_t i = 0; i < prim.attributes_count; ++i) {
+        const auto& attribute = prim.attributes[i];
+        if (attribute.type == cgltf_attribute_type_texcoord && attribute.index == set.intVal) {
+            uv = attribute.data;
+            break;
+        }
+    }
+    if (!uv || uv->type != cgltf_type_vec2 || uv->count != vertices) {
+        error = "lightmap on " + md.name + " requires TEXCOORD_" + std::to_string(set.intVal);
+        return false;
+    }
+    md.uvs2.resize(vertices * 2);
+    if (cgltf_accessor_unpack_floats(uv, md.uvs2.data(), md.uvs2.size()) != md.uvs2.size() ||
+        !std::all_of(md.uvs2.begin(), md.uvs2.end(), [](float v) { return std::isfinite(v); })) {
+        error = "could not read lightmap TEXCOORD_" + std::to_string(set.intVal) + " on " + md.name;
+        return false;
+    }
+    const auto rel = fs::u8path(uri.strVal);
+    std::error_code ec;
+    const auto root = fs::weakly_canonical(dir.empty() ? fs::path(".") : dir, ec);
+    if (ec) { error = "could not resolve glTF lightmap directory"; return false; }
+    const auto atlas = fs::weakly_canonical(root / rel, ec);
+    const auto within = atlas.lexically_relative(root);
+    if (ec || rel.has_root_path() || within.empty() || *within.begin() == "..") {
+        error = "lightmap on " + md.name + " must be inside the model directory";
+        return false;
+    }
+    auto it = lightmaps.find(atlas);
+    if (it == lightmaps.end()) {
+        auto loaded = readLightmap(atlas);
+        if (!loaded.pixels) { error = "could not read lightmap " + atlas.u8string(); return false; }
+        it = lightmaps.emplace(atlas, std::move(loaded)).first;
+        files.push_back(atlas.u8string());
+    }
+    md.lmW = it->second.width;
+    md.lmH = it->second.height;
+    md.lmHalf = it->second.pixels;
+    return true;
+}
+
 // A finished part: texture (or a flat colour), colour factor, blend mode.
 void finish(MeshData& md, const Image* img, const float color[4], bool blend, bool cutout, float cutoff) {
     md.nVerts = static_cast<u32>(md.positions.size() / 3);
@@ -115,9 +214,10 @@ bool importGltf(const std::string& path, std::vector<MeshData>& meshes, std::vec
     opt.file.release = gltfRelease;
     cgltf_data* data = nullptr;
     if (cgltf_parse_file(&opt, path.c_str(), &data) != cgltf_result_success) { error = "not a readable glTF file: " + path; return false; }
-    if (cgltf_load_buffers(&opt, data, path.c_str()) != cgltf_result_success) { cgltf_free(data); error = "glTF buffers missing next to " + path; return false; }
+    const std::unique_ptr<cgltf_data, decltype(&cgltf_free)> owned(data, cgltf_free);
+    if (cgltf_load_buffers(&opt, data, path.c_str()) != cgltf_result_success) { error = "glTF buffers missing next to " + path; return false; }
     // Accessor / buffer-view ranges, index ranges and node loops are only checked here; the reads below trust them.
-    if (cgltf_validate(data) != cgltf_result_success) { cgltf_free(data); error = "malformed glTF (failed validation): " + path; return false; }
+    if (cgltf_validate(data) != cgltf_result_success) { error = "malformed glTF (failed validation): " + path; return false; }
     files.push_back(path);
     const fs::path dir = fs::u8path(path).parent_path();
     for (cgltf_size b = 0; b < data->buffers_count; ++b)
@@ -128,6 +228,7 @@ bool importGltf(const std::string& path, std::vector<MeshData>& meshes, std::vec
             files.push_back((dir / fs::u8path(rel)).u8string());
         }
     std::map<const cgltf_image*, Image> images;
+    std::map<fs::path, ImportedLightmap> lightmaps;
     auto image = [&](const cgltf_texture_view& view) -> const Image* {
         if (!view.texture || !view.texture->image) return nullptr;
         const cgltf_image* im = view.texture->image;
@@ -225,10 +326,10 @@ bool importGltf(const std::string& path, std::vector<MeshData>& meshes, std::vec
                 if (m.unlit && !img) {}   // unlit materials draw the same way here
             }
             finish(md, img, color, blend, cutout, cutoff);
+            if (!bindLightmap(prim, pos->count, dir, md, lightmaps, files, error)) return false;
             meshes.push_back(std::move(md));
         }
     }
-    cgltf_free(data);
     if (meshes.empty()) { error = "no triangle meshes in " + path; return false; }
     return true;
 }

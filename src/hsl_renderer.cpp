@@ -1,5 +1,6 @@
 #include <atomic>
 #include "hsl_renderer.h"
+#include "half_float.h"
 #include "selection_spirv.h"
 #include "guide_spirv.h"
 #include "debug_spirv.h"
@@ -131,16 +132,6 @@ uint32_t maxDecodedSide() {
     }();
     const uint32_t set = g_textureCap.load(), cap = set == 0xFFFFFFFEu ? envCap : set;
     return cap ? cap : 0xFFFFFFFFu;
-}
-
-uint16_t toHalf(float f) {
-    uint32_t x; std::memcpy(&x, &f, 4);
-    uint32_t sign = (x >> 16) & 0x8000, exp = (x >> 23) & 0xFF, mant = x & 0x7FFFFF;
-    if (exp == 0xFF) return static_cast<uint16_t>(sign | 0x7C00 | (mant ? 0x200 : 0));
-    int e = static_cast<int>(exp) - 127 + 15;
-    if (e >= 31) return static_cast<uint16_t>(sign | 0x7C00);
-    if (e <= 0) return static_cast<uint16_t>(sign);
-    return static_cast<uint16_t>(sign | (e << 10) | (mant >> 13));
 }
 
 VkDescriptorType descriptorType(spv::ResKind k) {

@@ -492,6 +492,7 @@ bool loadHslScene(const std::vector<std::string>& apkPaths, HslScene& scene, std
                 } else {
                     md.shaderPath = md.alphaTest ? kClayCutoutProgram : kClayProgram;
                 }
+                if (md.hasLmHdr()) ++lightmapped;
                 scene.meshes.push_back(std::move(md));
                 scene.meshSource.push_back(static_cast<int>(i));
             }
