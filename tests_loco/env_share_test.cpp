@@ -9,8 +9,8 @@
 //     legacy:  also run the layer's old way (shared slot read as it is) and show the test catches what it got wrong
 // Also: the State layouts of a mismatched pair (an older Frame Home with this layer, and the other way) fail safe.
 //
-// Build (from the repo): g++ -O1 -g -std=c++17 -fsanitize=thread -Ithird_party/vulkan-headers/include -Isrc
-//   tests_loco/env_share_test.cpp -o env_share_test -lpthread
+// Build with CMake: configure with -DFRAME_TESTS=ON, then build the env_share_test target.
+// For ThreadSanitizer, configure a separate build with -DCMAKE_CXX_FLAGS="-g -fsanitize=thread".
 #include "../layer/frame_home_layer.cpp"
 
 #include <sys/wait.h>
